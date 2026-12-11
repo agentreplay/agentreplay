@@ -94,6 +94,8 @@ _config: Optional[SDKConfig] = None
 _client = None
 _batching_client = None
 _initialized = False
+_atexit_registered = False
+_prev_signal_handlers: Dict[int, Any] = {}
 _lock = threading.Lock()
 
 
@@ -297,10 +299,7 @@ def init(
                 max_buffer_size=_config.max_queue_size,
             )
             
-            # Register shutdown handlers
-            atexit.register(_atexit_handler)
-            signal.signal(signal.SIGTERM, _signal_handler)
-            signal.signal(signal.SIGINT, _signal_handler)
+            _register_shutdown_handlers()
         
         _initialized = True
         
@@ -310,7 +309,33 @@ def init(
         return _config
 
 
-def _atexit_handler():
+def _register_shutdown_handlers() -> None:
+    """Register atexit hook once and wrap SIGTERM/SIGINT on the main thread."""
+    global _atexit_registered
+    if not _atexit_registered:
+        atexit.register(_atexit_handler)
+        _atexit_registered = True
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        prev = signal.getsignal(sig)
+        if prev is not _signal_handler:
+            _prev_signal_handlers[sig] = prev
+            signal.signal(sig, _signal_handler)
+
+
+def _restore_signal_handlers() -> None:
+    """Restore signal handlers saved during init."""
+    if threading.current_thread() is threading.main_thread():
+        for sig, prev in list(_prev_signal_handlers.items()):
+            if signal.getsignal(sig) is _signal_handler:
+                signal.signal(sig, prev)
+    _prev_signal_handlers.clear()
+
+
+def _atexit_handler() -> None:
     """Handle process exit."""
     try:
         shutdown(timeout=2.0)
@@ -318,12 +343,31 @@ def _atexit_handler():
         pass
 
 
-def _signal_handler(signum, frame):
-    """Handle SIGTERM/SIGINT."""
-    try:
-        shutdown(timeout=2.0)
-    except Exception:
-        pass
+def _signal_handler(signum: int, frame: Any) -> None:
+    """Flush SDK on SIGTERM/SIGINT, then chain to the previous handler."""
+    prev = _prev_signal_handlers.pop(signum, signal.SIG_DFL)
+    if threading.current_thread() is threading.main_thread():
+        if signal.getsignal(signum) is _signal_handler:
+            signal.signal(signum, prev if prev is not None else signal.SIG_DFL)
+
+    # Avoid self-deadlock if a signal interrupts the main thread while _lock is held.
+    if _lock.acquire(blocking=False):
+        _lock.release()
+        try:
+            shutdown(timeout=2.0)
+        except Exception:
+            pass
+
+    if prev is signal.SIG_IGN:
+        return
+    if callable(prev):
+        prev(signum, frame)
+        return
+    if signum == signal.SIGINT:
+        signal.default_int_handler(signum, frame)
+        return
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 
 # =============================================================================
@@ -478,6 +522,7 @@ def shutdown(timeout: Optional[float] = None) -> None:
                     logger.error(f"[Agentreplay] Error closing client: {e}")
             _client = None
         
+        _restore_signal_handlers()
         _initialized = False
         
         if _config and _config.debug:
@@ -497,6 +542,7 @@ def reset() -> None:
         _config = None
         _client = None
         _batching_client = None
+        _restore_signal_handlers()
         _initialized = False
 
 
